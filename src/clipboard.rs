@@ -60,6 +60,7 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 const TRANSFER_CHUNK: usize = 64 * 1024;
 const TRANSFER_BURST: usize = 4 * 1024 * 1024;
 const WRITE_BURST: usize = 4 * 1024 * 1024;
+const MAX_OUTGOING_TRANSFERS: usize = 8;
 
 #[derive(Clone)]
 pub struct ClipHandle {
@@ -301,8 +302,15 @@ struct Transfer {
 }
 
 struct Owned {
+    id: u64,
     kind: EntryKind,
     body: Arc<[u8]>,
+}
+
+struct OutgoingTransfer {
+    id: u64,
+    writer_token: Option<RegistrationToken>,
+    timer_token: Option<RegistrationToken>,
 }
 
 struct Runtime {
@@ -320,6 +328,8 @@ struct Runtime {
     source: Option<Source>,
     owned: Option<Owned>,
     transfer: Option<Transfer>,
+    next_outgoing_id: u64,
+    outgoing: Vec<OutgoingTransfer>,
 }
 
 impl Runtime {
@@ -350,17 +360,22 @@ impl Runtime {
         match command {
             ClipCommand::Use(id) => {
                 if let Some(entry) = self.history.use_entry(id) {
-                    self.serve_entry(entry);
+                    self.serve_entry(id, entry);
                     self.publish();
                 }
             }
             ClipCommand::Delete(id) => {
                 if self.history.delete(id) {
+                    if self.owned.as_ref().is_some_and(|owned| owned.id == id) {
+                        self.clear_owned_selection();
+                    }
                     self.publish();
                 }
             }
             ClipCommand::Clear => {
                 self.history.clear();
+                self.clear_owned_selection();
+                self.cancel_all_outgoing();
                 self.publish();
             }
             ClipCommand::SetPrivate(private) => {
@@ -370,13 +385,47 @@ impl Runtime {
                 self.history.set_private(private);
                 if private {
                     self.cancel_transfer();
+                    self.cancel_all_outgoing();
                 }
                 self.publish();
             }
         }
     }
 
-    fn serve_entry(&mut self, data: EntryData) {
+    fn clear_owned_selection(&mut self) {
+        self.owned = None;
+        if let Some(previous) = self.source.take() {
+            self.device.set_selection(None);
+            previous.destroy();
+            let _ = self.connection.flush();
+        }
+    }
+
+    fn finish_outgoing(&mut self, id: u64) {
+        if let Some(pos) = self.outgoing.iter().position(|entry| entry.id == id) {
+            let entry = self.outgoing.remove(pos);
+            if let Some(token) = entry.writer_token {
+                self.loop_handle.remove(token);
+            }
+            if let Some(token) = entry.timer_token {
+                self.loop_handle.remove(token);
+            }
+        }
+    }
+
+    fn cancel_all_outgoing(&mut self) {
+        let pending = std::mem::take(&mut self.outgoing);
+        for entry in pending {
+            if let Some(token) = entry.writer_token {
+                self.loop_handle.remove(token);
+            }
+            if let Some(token) = entry.timer_token {
+                self.loop_handle.remove(token);
+            }
+        }
+    }
+
+    fn serve_entry(&mut self, id: u64, data: EntryData) {
         let source = self.manager.create_data_source(&self.qh);
         let mut flavors: Vec<(String, Arc<[u8]>)> = Vec::new();
         match data.kind {
@@ -399,6 +448,7 @@ impl Runtime {
         }
 
         self.owned = Some(Owned {
+            id,
             kind: data.kind,
             body: data.body,
         });
@@ -657,27 +707,54 @@ impl Runtime {
             WriteStep::Writing => {}
         }
 
+        while self.outgoing.len() >= MAX_OUTGOING_TRANSFERS {
+            let oldest_id = self.outgoing[0].id;
+            self.finish_outgoing(oldest_id);
+        }
+
+        let transfer_id = self.next_outgoing_id;
+        self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
+
         let pipe = OutgoingPipe {
             writer,
             outgoing: RefCell::new(outgoing),
         };
-        let registered = self.loop_handle.insert_source(
+        let writer_token = match self.loop_handle.insert_source(
             Generic::new(pipe, Interest::WRITE, Mode::Level),
-            |_, pipe, _: &mut Runtime| {
+            move |_, pipe, runtime: &mut Runtime| {
                 let step = {
                     let mut outgoing = pipe.outgoing.borrow_mut();
                     outgoing.pump(&pipe.writer)
                 };
-                let action = match step {
-                    WriteStep::Writing => PostAction::Continue,
-                    WriteStep::Finished | WriteStep::Abandoned => PostAction::Remove,
-                };
-                Ok(action)
+                match step {
+                    WriteStep::Writing => Ok(PostAction::Continue),
+                    WriteStep::Finished | WriteStep::Abandoned => {
+                        runtime.finish_outgoing(transfer_id);
+                        Ok(PostAction::Remove)
+                    }
+                }
             },
-        );
-        if let Err(error) = registered {
-            eprintln!("clip-vault: could not finish serving clipboard: {error}");
-        }
+        ) {
+            Ok(token) => token,
+            Err(error) => {
+                eprintln!("clip-vault: could not finish serving clipboard: {error}");
+                return;
+            }
+        };
+
+        let timer_token = self
+            .loop_handle
+            .insert_source(Timer::from_duration(TRANSFER_TIMEOUT), move |_, (), runtime: &mut Runtime| {
+                runtime.finish_outgoing(transfer_id);
+                TimeoutAction::Drop
+            })
+            .ok();
+
+        self.outgoing.push(OutgoingTransfer {
+            id: transfer_id,
+            writer_token: Some(writer_token),
+            timer_token,
+        });
     }
 
     fn on_source_cancelled(&mut self, id: &ObjectId) {
@@ -760,7 +837,7 @@ enum ReadStep {
 fn pump_reader(reader: &PipeReader, buffer: &mut Vec<u8>, limit: usize) -> ReadStep {
     let mut taken = 0usize;
     loop {
-        if buffer.len() >= limit {
+        if buffer.len() > limit {
             return ReadStep::TooLarge;
         }
         if taken >= TRANSFER_BURST {
@@ -768,7 +845,11 @@ fn pump_reader(reader: &PipeReader, buffer: &mut Vec<u8>, limit: usize) -> ReadS
         }
 
         let start = buffer.len();
-        let wanted = TRANSFER_CHUNK.min(limit - start);
+        let wanted = if start == limit {
+            1
+        } else {
+            TRANSFER_CHUNK.min(limit - start)
+        };
         buffer.resize(start + wanted, 0);
 
         match (&mut &*reader).read(&mut buffer[start..]) {
@@ -778,6 +859,9 @@ fn pump_reader(reader: &PipeReader, buffer: &mut Vec<u8>, limit: usize) -> ReadS
             }
             Ok(read) => {
                 buffer.truncate(start + read);
+                if buffer.len() > limit {
+                    return ReadStep::TooLarge;
+                }
                 taken += read;
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
@@ -864,6 +948,8 @@ fn run(snapshot_tx: watch::Sender<Arc<Snapshot>>, command_rx: Channel<ClipComman
         source: None,
         owned: None,
         transfer: None,
+        next_outgoing_id: 0,
+        outgoing: Vec::new(),
     };
 
     let commands = runtime.loop_handle.insert_source(
@@ -883,11 +969,14 @@ fn run(snapshot_tx: watch::Sender<Arc<Snapshot>>, command_rx: Channel<ClipComman
     if let Some(listener) = crate::control::Listener::open() {
         let registered = runtime.loop_handle.insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, listener, runtime: &mut Runtime| {
-                if listener.receive() {
-                    runtime.on_toggle();
+            |_, listener, runtime: &mut Runtime| match listener.receive() {
+                Some(toggled) => {
+                    if toggled {
+                        runtime.on_toggle();
+                    }
+                    Ok(PostAction::Continue)
                 }
-                Ok(PostAction::Continue)
+                None => Ok(PostAction::Remove),
             },
         );
         if let Err(error) = registered {
@@ -899,6 +988,8 @@ fn run(snapshot_tx: watch::Sender<Arc<Snapshot>>, command_rx: Channel<ClipComman
 
     if let Err(error) = event_loop.run(None, &mut runtime, |_| {}) {
         eprintln!("clip-vault: capture event loop stopped: {error}");
+        runtime.error = Some(format!("Wayland disconnected: {error}"));
+        runtime.publish();
     }
 }
 

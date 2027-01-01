@@ -22,14 +22,19 @@ pub fn toggle() {
         let Ok(socket) = UnixDatagram::unbound() else {
             continue;
         };
-        if socket.connect(&path).is_err() {
-            let _ = std::fs::remove_file(&path);
+        if let Err(error) = socket.connect(&path) {
+            if is_stale_socket_error(&error) {
+                let _ = std::fs::remove_file(&path);
+            }
             continue;
         }
-        if socket.send(b"t").is_ok() {
-            return;
+        match socket.send(b"t") {
+            Ok(_) => return,
+            Err(error) if is_stale_socket_error(&error) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => {}
         }
-        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -70,7 +75,7 @@ impl Listener {
         None
     }
 
-    pub(crate) fn receive(&self) -> bool {
+    pub(crate) fn receive(&self) -> Option<bool> {
         let mut buffer = [0u8; 32];
         let mut toggled = false;
 
@@ -80,9 +85,9 @@ impl Listener {
                     toggled = true;
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return toggled,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Some(toggled),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return toggled,
+                Err(_) => return None,
             }
         }
     }
@@ -112,8 +117,26 @@ fn sockets(directory: &Path) -> Vec<PathBuf> {
                 .is_some_and(|extension| extension == "sock")
         })
         .collect();
-    paths.sort();
+    paths.sort_by_key(|path| {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let pid = stem
+            .split('-')
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        (pid, path.clone())
+    });
     paths
+}
+
+fn is_stale_socket_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::NotFound
+    )
 }
 
 fn sweep(directory: &Path) {
@@ -121,13 +144,12 @@ fn sweep(directory: &Path) {
         let Ok(socket) = UnixDatagram::unbound() else {
             continue;
         };
-        if socket.connect(&path).is_err() {
-            let _ = std::fs::remove_file(&path);
+        if let Err(error) = socket.connect(&path) {
+            if is_stale_socket_error(&error) {
+                let _ = std::fs::remove_file(&path);
+            }
         } else if let Err(error) = socket.send(b"?")
-            && matches!(
-                error.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::NotFound
-            )
+            && is_stale_socket_error(&error)
         {
             let _ = std::fs::remove_file(&path);
         }
@@ -138,4 +160,40 @@ fn nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_stale_errors_remove_sockets() {
+        assert!(is_stale_socket_error(&std::io::Error::from(
+            ErrorKind::ConnectionRefused
+        )));
+        assert!(is_stale_socket_error(&std::io::Error::from(
+            ErrorKind::NotFound
+        )));
+        assert!(!is_stale_socket_error(&std::io::Error::from(
+            ErrorKind::WouldBlock
+        )));
+        assert!(!is_stale_socket_error(&std::io::Error::from(
+            ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn sockets_sort_numerically_by_pid() {
+        let dir = std::env::temp_dir().join(format!("clip-vault-sort-test-{}", nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("10000-a.sock"), b"").unwrap();
+        std::fs::write(dir.join("9999-a.sock"), b"").unwrap();
+        let sorted = sockets(&dir);
+        let names: Vec<_> = sorted
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(names, vec!["9999-a.sock", "10000-a.sock"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

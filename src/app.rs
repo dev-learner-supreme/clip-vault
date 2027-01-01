@@ -24,7 +24,7 @@ use futures::stream;
 use crate::clipboard::{ClipCommand, ClipHandle};
 use crate::history::{CaptureState, EntryKind, EntryMeta, Snapshot};
 
-const POPUP_WIDTH: f32 = 380.0;
+const POPUP_WIDTH: f32 = 360.0;
 const LIST_ROW_HEIGHT: f32 = 36.0;
 const LIST_GAP: f32 = 4.0;
 const ROW_STRIDE: f32 = LIST_ROW_HEIGHT + LIST_GAP;
@@ -138,7 +138,20 @@ impl Application for AppModel {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
-        if !matches!(message, Message::Clear) {
+        if matches!(
+            message,
+            Message::Search(_)
+                | Message::Append(_)
+                | Message::Backspace
+                | Message::MoveUp
+                | Message::MoveDown
+                | Message::Confirm
+                | Message::Use(_)
+                | Message::Delete(_)
+                | Message::TogglePrivate
+                | Message::TogglePopup
+                | Message::ClosePopup
+        ) {
             self.confirm_clear = false;
         }
         match message {
@@ -326,6 +339,13 @@ impl AppModel {
     }
 
     fn closed(&mut self, id: Id) -> Task<cosmic::Action<Message>> {
+        if self.keyboard_surface == Some(id) {
+            self.keyboard_surface = None;
+            if self.focused_surface == Some(id) {
+                self.focused_surface = None;
+            }
+            return Task::none();
+        }
         if self.popup != Some(id) {
             return Task::none();
         }
@@ -334,6 +354,7 @@ impl AppModel {
         self.focused_surface = None;
         self.pointer_inside_popup = false;
         self.outside_close_armed = false;
+        self.dismissed_at = Some(Instant::now());
         self.release_keyboard()
     }
 

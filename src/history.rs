@@ -146,6 +146,12 @@ impl History {
             let id = entry.id;
             self.total_bytes += entry.memory_bytes();
             self.entries.push_front(entry);
+            while self.entries.len() > MAX_ENTRIES || self.total_bytes > MAX_TOTAL_BYTES {
+                let Some(old) = self.entries.pop_back() else {
+                    break;
+                };
+                self.total_bytes = self.total_bytes.saturating_sub(old.memory_bytes());
+            }
             return Some(id);
         }
 
