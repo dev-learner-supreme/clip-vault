@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::event::PlatformSpecific;
 use cosmic::iced::event::wayland::{Event as WaylandEvent, LayerEvent, PopupEvent};
-use cosmic::iced::keyboard::{Event as KeyboardEvent, Key, key::Named};
+use cosmic::iced::keyboard::{Event as KeyboardEvent, Key, Modifiers, key::Named};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     KeyboardInteractivity, Layer, set_keyboard_interactivity,
@@ -32,6 +32,7 @@ const MAX_VISIBLE_ROWS: usize = 6;
 const REOPEN_GUARD: Duration = Duration::from_millis(400);
 
 static LIST_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("clip-vault-list"));
+static SEARCH_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("clip-vault-search"));
 
 pub struct AppModel {
     core: cosmic::Core,
@@ -45,6 +46,7 @@ pub struct AppModel {
     dismissed_at: Option<Instant>,
     search: String,
     selected: Option<u64>,
+    confirm_clear: bool,
     last_toggle: u64,
     thumbs: HashMap<u64, widget::image::Handle>,
 }
@@ -62,6 +64,8 @@ pub enum Message {
     PointerLeft(Id),
     Snapshot(Arc<Snapshot>),
     Search(String),
+    Append(String),
+    Backspace,
     MoveUp,
     MoveDown,
     Confirm,
@@ -101,6 +105,7 @@ impl Application for AppModel {
             dismissed_at: None,
             search: String::new(),
             selected: None,
+            confirm_clear: false,
             last_toggle: 0,
             thumbs: HashMap::new(),
         };
@@ -133,6 +138,9 @@ impl Application for AppModel {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        if !matches!(message, Message::Clear) {
+            self.confirm_clear = false;
+        }
         match message {
             Message::Snapshot(snapshot) => {
                 let toggle_changed = snapshot.toggle != self.last_toggle;
@@ -147,10 +155,20 @@ impl Application for AppModel {
                 }
             }
             Message::Search(search) => {
-                self.search = search;
+                return self.set_search(search);
+            }
+            Message::Append(text) => {
                 if self.popup.is_some() {
-                    self.settle_selection();
-                    return self.scroll_to_selected();
+                    let mut query = self.search.clone();
+                    query.push_str(&text);
+                    return self.set_search(query);
+                }
+            }
+            Message::Backspace => {
+                if self.popup.is_some() {
+                    let mut query = self.search.clone();
+                    query.pop();
+                    return self.set_search(query);
                 }
             }
             Message::TogglePopup => return self.toggle_popup(),
@@ -200,7 +218,12 @@ impl Application for AppModel {
                 self.clip.send(ClipCommand::Delete(id));
             }
             Message::Clear => {
-                self.clip.send(ClipCommand::Clear);
+                if self.confirm_clear {
+                    self.confirm_clear = false;
+                    self.clip.send(ClipCommand::Clear);
+                } else if !self.snapshot.entries.is_empty() {
+                    self.confirm_clear = true;
+                }
             }
             Message::TogglePrivate => {
                 let paused = matches!(self.snapshot.capture, CaptureState::Paused);
@@ -264,6 +287,7 @@ impl AppModel {
         self.popup = Some(popup);
         self.search.clear();
         self.selected = self.first_visible_id();
+        self.confirm_clear = false;
         self.focused_surface = None;
         self.pointer_inside_popup = false;
         self.outside_close_armed = false;
@@ -391,6 +415,7 @@ impl AppModel {
 
     fn close_popup(&mut self) -> Task<cosmic::Action<Message>> {
         self.selected = None;
+        self.confirm_clear = false;
         self.focused_surface = None;
         self.pointer_inside_popup = false;
         self.outside_close_armed = false;
@@ -400,6 +425,15 @@ impl AppModel {
             None => Task::none(),
         };
         Task::batch([destroy, self.release_keyboard()])
+    }
+
+    fn set_search(&mut self, search: String) -> Task<cosmic::Action<Message>> {
+        self.search = search;
+        if self.popup.is_some() {
+            self.settle_selection();
+            return self.scroll_to_selected();
+        }
+        Task::none()
     }
 
     fn visible_ids(&self) -> Vec<u64> {
@@ -468,6 +502,7 @@ impl AppModel {
 
         children.push(
             widget::text_input("Search clipboard", self.search.as_str())
+                .id(SEARCH_ID.clone())
                 .on_input(Message::Search)
                 .width(Length::Fill)
                 .into(),
@@ -480,7 +515,7 @@ impl AppModel {
         } else if paused {
             "Paused - not recording"
         } else {
-            "Memory only"
+            "Clears on exit"
         };
 
         let mut controls: Vec<Element<'_, Message>> = vec![
@@ -500,8 +535,13 @@ impl AppModel {
             );
         }
         if !self.snapshot.entries.is_empty() {
-            controls.push(
+            let clear = if self.confirm_clear {
+                widget::button::destructive("Confirm")
+            } else {
                 widget::button::standard("Clear")
+            };
+            controls.push(
+                clear
                     .on_press(Message::Clear)
                     .height(Length::Fixed(30.0))
                     .padding([0, 12])
@@ -549,37 +589,47 @@ impl AppModel {
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                         .width(Length::Fill);
 
-                    let content: Element<'_, Message> = if entry.kind == EntryKind::Image {
-                        let mut row_children: Vec<Element<'_, Message>> = Vec::new();
-                        if let Some(handle) = self.thumbs.get(&entry.id) {
-                            row_children.push(
+                    let content: Element<'_, Message> = {
+                        let leading: Element<'_, Message> = if entry.kind == EntryKind::Image {
+                            if let Some(handle) = self.thumbs.get(&entry.id) {
                                 widget::image(handle.clone())
                                     .width(Length::Fixed(24.0))
                                     .height(Length::Fixed(24.0))
                                     .border_radius(4.0)
-                                    .into(),
-                            );
-                        } else {
-                            row_children.push(
+                                    .into()
+                            } else {
                                 widget::icon::icon(
                                     widget::icon::from_name("image-x-generic-symbolic").handle(),
                                 )
                                 .size(18)
-                                .into(),
-                            );
-                        }
-                        row_children.push(label.into());
-                        widget::row::with_children(row_children)
-                            .spacing(8)
-                            .align_y(Alignment::Center)
-                            .width(Length::Fill)
+                                .into()
+                            }
+                        } else {
+                            widget::icon::icon(
+                                widget::icon::from_name("text-x-generic-symbolic").handle(),
+                            )
+                            .size(16)
                             .into()
-                    } else {
-                        label.into()
+                        };
+                        widget::row::with_children(vec![
+                            widget::container(leading)
+                                .center(Length::Fixed(24.0))
+                                .into(),
+                            label.into(),
+                        ])
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill)
+                        .into()
                     };
 
+                    let content = widget::container(content)
+                        .height(Length::Fixed(LIST_ROW_HEIGHT))
+                        .width(Length::Fill)
+                        .align_y(Alignment::Center);
+
                     let use_button = widget::button::custom(content)
-                        .class(cosmic::theme::Button::Text)
+                        .class(quiet_button())
                         .on_press(Message::Use(entry.id))
                         .padding([0, 8])
                         .height(Length::Fixed(LIST_ROW_HEIGHT))
@@ -589,6 +639,11 @@ impl AppModel {
                         widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
                             .on_press(Message::Delete(entry.id))
                             .padding(8);
+                    let delete_button = widget::tooltip(
+                        delete_button,
+                        widget::text::caption("Delete"),
+                        widget::tooltip::Position::Bottom,
+                    );
 
                     let row =
                         widget::row::with_children(vec![use_button.into(), delete_button.into()])
@@ -601,7 +656,7 @@ impl AppModel {
                         .padding([0, 4])
                         .width(Length::Fill)
                         .class(if selected {
-                            active_row()
+                            selected_row()
                         } else {
                             cosmic::theme::Container::Transparent
                         })
@@ -630,6 +685,14 @@ impl AppModel {
                     .into(),
             );
         }
+
+        children.push(
+            widget::container(widget::text::caption(
+                "Up/Down navigate  -  Enter copy  -  Esc close",
+            ))
+            .center_x(Length::Fill)
+            .into(),
+        );
 
         widget::container(
             widget::column::with_children(children)
@@ -667,16 +730,35 @@ fn snapshots(handle: &ClipHandle) -> Subscription<Message> {
 }
 
 fn keys() -> Subscription<Message> {
-    event::listen_with(|event, _status, _id| match event {
-        IcedEvent::Keyboard(KeyboardEvent::KeyPressed { key, .. }) => match key {
+    event::listen_with(|event, status, _id| match event {
+        IcedEvent::Keyboard(KeyboardEvent::KeyPressed {
+            key,
+            modifiers,
+            text,
+            ..
+        }) => match key {
             Key::Named(Named::ArrowUp) => Some(Message::MoveUp),
             Key::Named(Named::ArrowDown) => Some(Message::MoveDown),
             Key::Named(Named::Enter) => Some(Message::Confirm),
             Key::Named(Named::Escape) => Some(Message::ClosePopup),
+            Key::Named(Named::Backspace) if status != event::Status::Captured => {
+                Some(Message::Backspace)
+            }
+            _ if status != event::Status::Captured
+                && (modifiers.is_empty() || modifiers == Modifiers::SHIFT) =>
+            {
+                typed(text.as_deref())
+            }
             _ => None,
         },
         _ => None,
     })
+}
+
+fn typed(text: Option<&str>) -> Option<Message> {
+    let text = text?;
+    (!text.is_empty() && !text.chars().any(char::is_control))
+        .then(|| Message::Append(text.to_owned()))
 }
 
 fn surfaces() -> Subscription<Message> {
@@ -700,13 +782,26 @@ fn just_dismissed(dismissed_at: Option<Instant>, now: Instant) -> bool {
     dismissed_at.is_some_and(|at| now.duration_since(at) < REOPEN_GUARD)
 }
 
-fn active_row() -> cosmic::theme::Container<'static> {
+fn quiet_button() -> cosmic::theme::Button {
+    fn plain(_: bool, _: &cosmic::Theme) -> widget::button::Style {
+        widget::button::Style::new()
+    }
+
+    cosmic::theme::Button::Custom {
+        active: Box::new(plain),
+        disabled: Box::new(|theme| plain(false, theme)),
+        hovered: Box::new(plain),
+        pressed: Box::new(plain),
+    }
+}
+
+fn selected_row() -> cosmic::theme::Container<'static> {
     cosmic::theme::Container::custom(|theme: &cosmic::Theme| {
-        let background = theme.cosmic().primary(theme.transparent).component.hover;
+        let background = theme.cosmic().background(theme.transparent).component.hover;
         widget::container::Style {
             background: Some(cosmic::iced::Color::from(background).into()),
             border: cosmic::iced::Border {
-                radius: theme.cosmic().corner_radii.radius_s.into(),
+                radius: theme.cosmic().corner_radii.radius_xs.into(),
                 ..Default::default()
             },
             ..Default::default()

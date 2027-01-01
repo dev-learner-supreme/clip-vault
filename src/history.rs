@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-pub const MAX_ENTRIES: usize = 50;
+pub const MAX_ENTRIES: usize = 20;
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;

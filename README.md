@@ -7,9 +7,9 @@ A small COSMIC panel applet that keeps clipboard history in memory only.
 - Text and image clipboard history (PNG, JPEG, BMP, GIF), in memory only.
 - Bounded 256 px raw RGBA thumbnails in the popup for image entries, decoded off the UI thread.
 - Click an entry to put it back on the clipboard; delete or clear entries.
-- Search, pause/resume capture and private mode.
+- Search (type to filter), pause/resume capture and private mode; `Clear` asks for confirmation.
 - Refuses selections advertising `x-kde-passwordManagerHint`.
-- Consistent COSMIC-style popup: fixed width, single-line ellipsized previews, aligned rows.
+- Consistent COSMIC-style popup: fixed width, type icons/thumbnails aligned in one column, single-line ellipsized previews, flat selected row, scrollbar gutter and a keyboard hint line.
 - `Super+V` registers as the toggle shortcut on first run only if the combination is unclaimed in COSMIC Settings -> Keyboard Shortcuts. The applet never replaces an existing shortcut.
 - With the popup open: Up/Down moves the highlighted entry, Enter copies the highlighted entry to the clipboard and closes the popup, Escape closes. Arrow navigation scrolls the list to keep the selection visible.
 - `clip-vault --toggle` opens/closes the popup on the running instance over a user-private Unix datagram socket (`$XDG_RUNTIME_DIR/clip-vault-control`, 0700 directory, 0600 sockets).
@@ -18,7 +18,7 @@ A small COSMIC panel applet that keeps clipboard history in memory only.
 
 - No network access, no subprocesses, no shell commands.
 - No history is written to disk. History disappears when the process exits.
-- Text entries: 256 KiB max each, 50 entries and 32 MiB total history.
+- Text entries: 256 KiB max each, 20 entries and 32 MiB total history.
 - Images: 16 MiB max each; decoding is capped at 8192 px per side and 128 MiB allocation; thumbnails are at most 256 px on the longest edge.
 - File-list clipboard selections are ignored.
 - Native user install (no Flatpak sandbox), so there is no `--filesystem` sandbox escape surface.
