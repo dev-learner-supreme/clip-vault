@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Clip Vault
+Comment=In-memory clipboard history for COSMIC
+Type=Application
+Icon=edit-paste-symbolic
+Exec=clip-vault
+Terminal=false
+StartupNotify=true
+Categories=COSMIC
+Keywords=COSMIC;Clipboard;History;
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
